@@ -6,6 +6,8 @@ import { createXmppClient, joinWithFocus } from './helpers/xmpp_client.js';
 
 const CONFERENCE = 'conference.localhost';
 const COMPONENT = 'endconference.localhost';
+const BREAKOUT_MUC = 'breakout.conference.localhost';
+const JITMEET_NS = 'http://jitsi.org/jitmeet';
 
 let _roomCounter = 0;
 const room = () => `end-conf-${++_roomCounter}@${CONFERENCE}`;
@@ -41,6 +43,42 @@ async function createRoom({ roomJid = room(), queryRoom } = {}) {
         roomName,
         focus,
         moderator };
+}
+
+/**
+ * Creates a breakout room of the room of the moderator, and moves the moderator into it: the focus joins the
+ * breakout room first, as jicofo does, then the moderator joins it and leaves the main room.
+ *
+ * @param {object} focus - The focus client of the room.
+ * @param {object} moderator - The moderator client, an occupant of roomJid.
+ * @param {string} roomJid - The main room.
+ * @returns {Promise<string>} The breakout room JID.
+ */
+async function moveModeratorToBreakoutRoom(focus, moderator, roomJid) {
+    await moderator.sendBreakoutRoomsMessage(BREAKOUT_MUC, 'features/breakout-rooms/add', { subject: 'Group 1' });
+
+    const parse = stanza => {
+        try {
+            return JSON.parse(stanza.getChild('json-message', JITMEET_NS)?.getText());
+        } catch {
+            return null;
+        }
+    };
+    const hasBreakoutRoom = payload => payload?.event === 'features/breakout-rooms/update'
+        && Object.values(payload.rooms ?? {}).some(r => !r.isMainRoom);
+    const update = await moderator.waitForMessage(stanza => hasBreakoutRoom(parse(stanza)), 6000);
+    const breakoutJid = Object.values(parse(update).rooms).find(r => !r.isMainRoom)?.jid;
+
+    assert.ok(breakoutJid, 'the breakout room must be in the update');
+
+    await focus.joinRoom(breakoutJid, 'focus');
+
+    const presence = await moderator.joinRoom(breakoutJid);
+
+    assert.notEqual(presence.attrs.type, 'error', 'the moderator must join the breakout room');
+    await moderator.leaveRoom(roomJid);
+
+    return breakoutJid;
 }
 
 /**
@@ -125,6 +163,60 @@ describe('mod_end_conference', () => {
                     `${label} unavailable presence must contain a <destroy> element`
                 );
             }
+        } finally {
+            await disconnectAll(focus, moderator, participant);
+        }
+    });
+
+
+    it('moderator in a breakout room can end the conference', async () => {
+        const { roomJid, focus, moderator } = await createRoom();
+
+        try {
+            await moveModeratorToBreakoutRoom(focus, moderator, roomJid);
+
+            await moderator.sendEndConference(COMPONENT);
+
+            // The main room is destroyed: the focus gets the destroy presence there, and the main room destroys
+            // its breakout rooms with the same reason, so the moderator gets one in the breakout room.
+            const isDestroyIn = host => p => p.attrs.type === 'unavailable'
+                && p.attrs.from?.includes(`@${host}/`)
+                && p.getChild('x', 'http://jabber.org/protocol/muc#user')?.getChild('destroy');
+            const [ focusPresence, modPresence ] = await Promise.all([
+                focus.waitForPresence(isDestroyIn(CONFERENCE)),
+                moderator.waitForPresence(isDestroyIn(BREAKOUT_MUC))
+            ]);
+
+            for (const presence of [ focusPresence, modPresence ]) {
+                const destroy = presence.getChild('x', 'http://jabber.org/protocol/muc#user').getChild('destroy');
+
+                assert.strictEqual(destroy.getChildText('reason'), 'The meeting has been terminated');
+            }
+        } finally {
+            await disconnectAll(focus, moderator);
+        }
+    });
+
+    it('non-moderator in a breakout room cannot end the conference', async () => {
+        const { roomJid, roomName, focus, moderator } = await createRoom();
+        const participant = await createXmppClient({ params: { room: roomName } });
+
+        try {
+            await participant.joinRoom(roomJid);
+
+            // The moderator creates the breakout room and moves to it, the participant follows.
+            const breakoutJid = await moveModeratorToBreakoutRoom(focus, moderator, roomJid);
+
+            await participant.joinRoom(breakoutJid);
+            await participant.leaveRoom(roomJid);
+
+            await participant.sendEndConference(COMPONENT);
+
+            await new Promise(resolve => setTimeout(resolve, 300));
+
+            const state = await getRoomState(roomJid);
+
+            assert.ok(state, 'room must still exist after a non-moderator in a breakout room tries end_conference');
         } finally {
             await disconnectAll(focus, moderator, participant);
         }

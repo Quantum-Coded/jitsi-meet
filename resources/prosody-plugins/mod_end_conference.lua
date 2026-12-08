@@ -2,7 +2,8 @@
 -- stanza containing an <end_conference/> child element to this component. The
 -- module looks up the room from the sender's jitsi_web_query_room / prefix
 -- session fields (set from the WebSocket URL query string by mod_jitsi_session),
--- verifies the sender is an occupant with moderator role, and calls room:destroy().
+-- verifies the sender is an occupant with moderator role (in the room or in one of its breakout rooms), and
+-- calls room:destroy() on the main room.
 -- Must be loaded as a dedicated Prosody component (type "end_conference"); the
 -- muc_component option must point to the MUC component host.
 --
@@ -11,6 +12,7 @@
 --
 local util = module:require 'util';
 local get_room_by_name_and_subdomain = util.get_room_by_name_and_subdomain;
+local get_occupant_by_real_jid = util.get_occupant_by_real_jid;
 local process_host_module = util.process_host_module;
 
 local END_CONFERENCE_REASON = 'The meeting has been terminated';
@@ -69,9 +71,10 @@ function on_message(event)
             return false;
         end
 
-        -- check that the participant requesting is a moderator and is an occupant in the room
+        -- check that the participant requesting is a moderator and is an occupant in the room or in one of its
+        -- breakout rooms: a moderator in a breakout room can end the meeting too
         local from = event.stanza.attr.from;
-        local occupant = room:get_occupant_by_real_jid(from);
+        local occupant = get_occupant_by_real_jid(room, from);
         if not occupant then
             module:log('warn', 'No occupant %s found for %s', from, room.jid);
             return false;
